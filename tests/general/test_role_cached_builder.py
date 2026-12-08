@@ -3,12 +3,16 @@ import dataclasses
 import importlib.util
 import json
 import sys
+import tomllib
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/utils/build_cached_dataset/distributed_cached_dataset.py'
+STAGE3_CONFIG = SCRIPT.with_name('cached_dataset_config_deepseek_v41_flash.toml')
 spec = importlib.util.spec_from_file_location('role_cached_builder', SCRIPT)
 builder = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = builder
@@ -16,16 +20,17 @@ spec.loader.exec_module(builder)
 
 
 @pytest.fixture
-def config(monkeypatch):
-    for name in ('DATA_SEED', 'DATASET_SHUFFLE', 'SPLIT_DATASET_RATIO', 'MS_SWIFT_REPO', 'ROLE_LOSS_CONFIG',
-                 'LOSS_SCALE', 'RUN_ID'):
+def config(monkeypatch, tmp_path):
+    for name in ('DATA_SEED', 'DATASET_SHUFFLE', 'SPLIT_DATASET_RATIO', 'ROLE_LOSS_CONFIG', 'LOSS_SCALE', 'RUN_ID'):
         monkeypatch.delenv(name, raising=False)
-    return builder.BuildConfig.from_file(SCRIPT.with_name(builder.DEFAULT_CONFIG_NAME))
+    monkeypatch.setenv('MS_SWIFT_REPO', str(ROOT))
+    example = builder.BuildConfig.from_file(SCRIPT.with_name(builder.DEFAULT_CONFIG_NAME))
+    return dataclasses.replace(example, raw_shards_dir=tmp_path / 'raw')
 
 
-def test_example_resolves_current_repository(config):
+def test_example_resolves_role_config_relative_to_toml(config):
     assert config.ms_swift_repo.resolve() == ROOT
-    assert config.role_loss_config.is_file()
+    assert config.role_loss_config == SCRIPT.with_name('role_loss_config_sft0_equiv.json')
     assert config.loss_scale == 'role'
     assert config.materialize_role_weights
 
@@ -95,3 +100,57 @@ def test_fingerprint_covers_agent_and_template_implementations(config):
     assert 'swift/template/register.py' in hashes
     assert 'swift/dataset/preprocessor/core.py' in hashes
     assert 'requirements/framework.txt' in hashes
+
+
+def test_stage3_loads_explicit_thinking_options():
+    config = builder.BuildConfig.from_file(STAGE3_CONFIG)
+    assert config.thinking_export_options == {'add_non_thinking_prefix': True, 'enable_thinking': True}
+
+
+@pytest.mark.parametrize('name', builder.THINKING_EXPORT_OPTIONS)
+def test_thinking_options_fingerprint_distinguishes_unset_true_and_false(config, name):
+    assert config.thinking_export_options == {}
+    assert name not in config.build_metadata
+    enabled = dataclasses.replace(config, **{name: True})
+    disabled = dataclasses.replace(config, **{name: False})
+    assert enabled.build_metadata[name] is True
+    assert disabled.build_metadata[name] is False
+    assert len({config.build_fingerprint, enabled.build_fingerprint, disabled.build_fingerprint}) == 3
+
+
+@pytest.mark.parametrize('name', builder.THINKING_EXPORT_OPTIONS)
+@pytest.mark.parametrize('value', ['"false"', '0'])
+def test_thinking_options_require_toml_boolean(tmp_path, name, value):
+    path = tmp_path / 'bad.toml'
+    assert tomllib.loads(STAGE3_CONFIG.read_text())['export'][name] is True
+    path.write_text(STAGE3_CONFIG.read_text().replace(f'{name} = true', f'{name} = {value}'))
+    with pytest.raises(ValueError, match=rf'export\.{name} must be a boolean'):
+        builder.BuildConfig.from_file(path)
+
+
+@pytest.mark.parametrize('options', [
+    {},
+    {'add_non_thinking_prefix': True, 'enable_thinking': True},
+    {'add_non_thinking_prefix': False, 'enable_thinking': False},
+    {'enable_thinking': False},
+])
+def test_shard_export_only_passes_explicit_thinking_options(config, tmp_path, monkeypatch, options):
+    config = dataclasses.replace(
+        config, cached_shards_dir=tmp_path / 'cached', local_work_root=tmp_path / 'local',
+        materialize_role_weights=False, **options)
+    config.raw_shards_dir.mkdir()
+    (config.raw_shards_dir / f'{builder.shard_name(0)}.jsonl').write_text('{}\n')
+    monkeypatch.setenv('MODELSCOPE_CACHE', str(tmp_path / 'modelscope'))
+    commands = []
+    shard = builder.CachedShardBuilder(config, SimpleNamespace(phase=lambda *args, **kwargs: nullcontext()))
+    monkeypatch.setattr(shard, '_run_with_heartbeat', lambda command, *_: commands.append(command))
+    monkeypatch.setattr(shard, '_copy_to_shared', lambda *_: None)
+    shard.build(0)
+    [command] = commands
+    for name in builder.THINKING_EXPORT_OPTIONS:
+        flag = f'--{name}'
+        if name in options:
+            assert command.count(flag) == 1
+            assert command[command.index(flag) + 1] == str(options[name]).lower()
+        else:
+            assert flag not in command

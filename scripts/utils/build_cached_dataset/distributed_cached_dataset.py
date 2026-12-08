@@ -22,6 +22,7 @@ from typing import Dict, Iterator, List, Optional, Tuple
 
 
 DEFAULT_CONFIG_NAME = "cached_dataset_config.example.toml"
+THINKING_EXPORT_OPTIONS = ("add_non_thinking_prefix", "enable_thinking")
 
 
 def log_progress(message: str) -> None:
@@ -129,6 +130,18 @@ class BuildConfig:
     script_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent)
     config_path: Path = field(default_factory=lambda: Path(__file__).resolve().with_name(DEFAULT_CONFIG_NAME))
     run_id: str = field(default_factory=lambda: f"r{time.strftime('%m%d%H%M%S')}")
+    add_non_thinking_prefix: Optional[bool] = None
+    enable_thinking: Optional[bool] = None
+
+    @property
+    def thinking_export_options(self) -> Dict[str, bool]:
+        """只透传 TOML 显式设置的值，保留 ms-swift 的模板默认行为。"""
+        options = {}
+        for name in THINKING_EXPORT_OPTIONS:
+            value = getattr(self, name)
+            if value is not None:
+                options[name] = value
+        return options
 
     @classmethod
     def from_file(cls, config_path: Path) -> "BuildConfig":
@@ -147,6 +160,13 @@ class BuildConfig:
         build = data.get("build", {})
         export = data.get("export", {})
         dataset = data.get("dataset", {})
+        thinking_options = {}
+        for name in THINKING_EXPORT_OPTIONS:
+            if name in export:
+                if not isinstance(export[name], bool):
+                    raise ValueError(f"{config_path}: export.{name} must be a boolean")
+                thinking_options[name] = export[name]
+
         run_id = os.environ.get("RUN_ID", f"r{time.strftime('%m%d%H%M%S')}")
         env_bin = Path(os.environ.get("ENV_BIN", runtime["env_bin"]))
         default_repo = Path(__file__).resolve().parents[3]
@@ -212,6 +232,7 @@ class BuildConfig:
             cuda_fallback_ld_path=os.environ.get("CUDA_FALLBACK_LD_PATH", runtime["cuda_fallback_ld_path"]),
             config_path=config_path,
             run_id=run_id,
+            **thinking_options,
         )
 
     @cached_property
@@ -269,6 +290,7 @@ class BuildConfig:
             "dataset_shuffle": self.dataset_shuffle,
             "split_dataset_ratio": self.split_dataset_ratio,
             "raw_manifest_sha256": sha256_file(raw_manifest) if raw_manifest.is_file() else None,
+            **self.thinking_export_options,
         }
 
     @cached_property
@@ -1024,6 +1046,8 @@ class CachedShardBuilder:
             ]
             if self.config.role_loss_config is not None:
                 command.extend(["--role_loss_config", str(self.config.role_loss_config)])
+            for name, value in self.config.thinking_export_options.items():
+                command.extend([f"--{name}", bool_arg(value)])
             with self.timing.phase("shard_export", **timing_fields):
                 self._run_with_heartbeat(command, env, heartbeat)
             self._copy_to_shared(local_out, shared_out, timing_fields, heartbeat)

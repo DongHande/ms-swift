@@ -73,13 +73,14 @@
 | 文件 | 用途 | 本次验收状态 |
 |---|---|---|
 | [cached_dataset_config.example.toml](cached_dataset_config.example.toml) | 新建环境的通用起点；占位模型、节点、环境、数据与输出路径；默认 4 分片、32768 长度、`delete` 截断、Qwen 模板 | 配置解析、当前仓库定位、role 配置解析及相关单测通过；未运行真实构建 |
-| [cached_dataset_config_d64_sft0_default.toml](cached_dataset_config_d64_sft0_default.toml) | 0908 历史 Qwen 生产配置；64 分片、65536 长度、`right` 截断及旧环境/数据/节点路径 | 已迁移并调整仓库路径；不是本次三个模型已经验收的生产配置 |
 | [role_loss_config_sft0_equiv.json](role_loss_config_sft0_equiv.json) | 构建物化与训练展开共用的 output-only 角色系数 | 与三模型严格等价配置内容一致 |
 | [run_distributed_build.sh](run_distributed_build.sh) | 薄启动入口，读取 `PYTHON_BIN`、`CONFIG`，默认引用通用示例 TOML | 默认引用的缺失配置已补齐；没有执行多节点启动 |
 
-新环境应复制通用示例并逐项填写，**不要直接启动历史 64 分片配置**。其中历史环境不是本次验证使用的共享 GLM baseline。构建器支持环境变量覆盖；审阅时需同时核对 TOML 与环境，尤其 `MODEL`、`MS_SWIFT_REPO`、`ROLE_LOSS_CONFIG`、`TEMPLATE`、`AGENT_TEMPLATE`、`LOSS_SCALE`、输出目录和节点列表。
+新环境应复制通用示例并逐项填写，不要直接启动历史生产配置。构建器支持环境变量覆盖；审阅时需同时核对 TOML 与环境，尤其 `MODEL`、`MS_SWIFT_REPO`、`ROLE_LOSS_CONFIG`、`TEMPLATE`、`AGENT_TEMPLATE`、`LOSS_SCALE`、输出目录和节点列表。
 
-`role_loss_config` 的相对路径以 TOML 所在目录解析；通用示例未指定 `runtime.ms_swift_repo` 时，从脚本位置定位当前仓库。三个真实模型的对应模板见第 5 节，不能只改模型目录而继续使用 Qwen 模板。本文不新增未经缓存运行验证的 DeepSeek/GLM 生产 TOML。
+`role_loss_config` 的相对路径以 TOML 所在目录解析；通用示例未指定 `runtime.ms_swift_repo` 时，从脚本位置定位当前仓库。三个真实模型的对应模板见第 5 节，不能只改模型目录而继续使用 Qwen 模板。
+
+Stage3 V4.1 配置在 `[export]` 显式设置 `add_non_thinking_prefix = true` 和 `enable_thinking = true`，对齐训练 profile。两个字段均可省略，省略时不传对应参数，沿用 ms-swift 默认值；显式设置（包括 `false`）时用于导出并计入构建指纹。
 
 ### 2.3 注入、缓存与训练不是同一层
 
@@ -168,7 +169,6 @@ L = \frac{\sum_t w_t\,\mathrm{CE}_t}{N_{\mathrm{有效标签}}}
 | `scripts/utils/build_cached_dataset/distributed_cached_dataset.py` | 迁移分片、任务领取、heartbeat、export、共享复制、合并和指纹；增强源码、配置、seed/shuffle/split 指纹，拒绝旧缓存复用；核对实际导入仓库，传递 cuDNN 环境；SSH 默认校验主机密钥，拒绝主机参数/路径/命令注入 | 最终 builder 15 项配置/指纹/主机/环境单测通过；没有真实 export、任务恢复、多节点复制/合并运行结果 |
 | `scripts/utils/build_cached_dataset/run_distributed_build.sh` | 保留轻量启动器，默认示例配置不再缺失 | Shell 静态检查；默认配置单测 |
 | `scripts/utils/build_cached_dataset/role_loss_config_sft0_equiv.json` | 迁移 output-only 等价系数，构建与训练共用 | 内容与最终 equivalent 配置一致 |
-| `scripts/utils/build_cached_dataset/cached_dataset_config_d64_sft0_default.toml` | 保留历史生产参数、更新 fork 路径并提示重新核对环境 | 配置迁移/静态检查，不作为本次生产构建通过证据 |
 | `scripts/utils/build_cached_dataset/cached_dataset_config.example.toml` | 新增通用配置，补齐启动器原缺失引用，避免默用旧仓库/生产路径 | 解析、仓库定位、role 配置单测 |
 
 源码/数据/配置指纹用于一致性与复用判断，不是恶意篡改防护认证，也没有记录所有已安装依赖版本。启动真实节点之前需审核节点列表、可信 `known_hosts`、资源参数和输出目录；本文没有触发任何远端构建。
@@ -309,7 +309,7 @@ SHA256：`7853795b2381508a58729fce89bc039d2e55207d875094b8de30fb3355f37455`。�
 | `scripts/utils/build_cached_dataset/distributed_cached_dataset.py` | 保留完整构建流程；补充指纹和 SSH 安全默认值，非实际分布式运行证明 |
 | `scripts/utils/build_cached_dataset/run_distributed_build.sh` | 保留启动器，补齐引用的缺失通用 TOML |
 | `scripts/utils/build_cached_dataset/role_loss_config_sft0_equiv.json` | 原样迁移 output-only 等价配置 |
-| `scripts/utils/build_cached_dataset/cached_dataset_config_d64_sft0_default.toml` | 保留历史参数、更新仓库路径并标注环境需重新核对，不默认执行 |
+| `scripts/utils/build_cached_dataset/cached_dataset_config_d64_sft0_default.toml` | 迁移时保留历史参数并更新仓库路径；后续确认与其他配置重复且无引用，已从本目录移除 |
 | `tests/loss_scale/test_role_loss_scale.py` | 保留原回归，新增关闭 think 与 OpenAI 注入/覆盖检查；后续真实结果见第 6 节 |
 | `docs/source/Customization/Agent-role-loss-scale.md` | 迁移能力与使用说明，将旧测试标为历史；当前迁移审阅统一指向本文 |
 | `docs/source/Customization/Architecture.md`、`docs/source_en/Customization/Architecture.md` | 两个文件分别保留官方内容并合并角色权重入口 |
