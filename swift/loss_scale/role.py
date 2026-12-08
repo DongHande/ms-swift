@@ -24,6 +24,10 @@ class RoleContent(str):
     pass
 
 
+def is_role_loss_masked(loss) -> bool:
+    return isinstance(loss, (int, float)) and loss == 0
+
+
 def _validate_weights(values: dict, required_keys: Sequence[str], field_name: str) -> Dict[str, float]:
     """校验权重字段完整性，并统一转换为非负有限浮点数。"""
     if not isinstance(values, dict):
@@ -292,7 +296,7 @@ class RoleLossScale(LossScale):
                 for index, item in enumerate(message_contexts):
                     source_role = self._item(source_roles, index) or 'assistant'
                     base_weight = self._message_weight(message, source_role, index)
-                    if self._item(loss, index) is False:
+                    if is_role_loss_masked(self._item(loss, index)):
                         base_weight = 0.0
                     if isinstance(item, str) and source_role != 'assistant':
                         empty_match = _EMPTY_THINK_RE.match(item) or re.match(r'^</think>\s*', item, re.DOTALL)

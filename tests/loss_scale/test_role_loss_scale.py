@@ -297,6 +297,47 @@ def test_tool_call_leading_close_think_is_masked(tmp_path):
     assert weights == [0., 1.5]
 
 
+@pytest.mark.parametrize('loss, expected_weights', [(False, [0., 0.]), (0, [0., 0.]), (0.0, [0., 0.]),
+                                                    (True, [1., 1.5]), (1, [1., 1.5]), (None, [1., 1.5])])
+def test_role_message_loss_masks_response_parts(tmp_path, loss, expected_weights):
+    strategy = get_loss_scale('role', _write_config(tmp_path))
+    content = ['answer', 'call']
+    messages = [{
+        'role': 'user',
+        'content': 'q'
+    }, {
+        'role': 'assistant',
+        'content': content,
+        '_source_role': ['assistant', 'tool_call'],
+        'loss': [loss, loss],
+    }]
+    assert strategy([content], [ContextType.RESPONSE], messages) == (content, expected_weights)
+
+
+@pytest.mark.parametrize('loss, prefix_stays_on_call', [(False, True), (0, True), (0.0, True), (1, False),
+                                                        (None, False)])
+def test_role_masked_assistant_does_not_take_tool_call_prefix(loss, prefix_stays_on_call):
+    from types import SimpleNamespace
+
+    from swift.agent_template import agent_template_map
+
+    template = SimpleNamespace(
+        agent_template=agent_template_map['deepseek_v41'](),
+        template_meta=None,
+        loss_scale=SimpleNamespace(base_strategy='role'))
+    messages = [{
+        'role': 'assistant',
+        'content': 'answer',
+        'loss': loss
+    }, {
+        'role': 'tool_call',
+        'content': '{"name":"lookup","arguments":{}}'
+    }]
+    Template._preprocess_tool_call(template, SimpleNamespace(messages=messages))
+    assert messages[1]['content'].startswith('\n\n') == prefix_stays_on_call
+    assert messages[0]['content'] == ('answer' if prefix_stays_on_call else 'answer\n\n')
+
+
 @pytest.mark.parametrize('agent_name', ['glm4_5', 'glm4_7', 'glm5_1'])
 @pytest.mark.parametrize('contents', [('', ''), ('same', 'same'), ('first', 'second')])
 def test_native_followup_preserves_user_provenance(agent_name, contents):

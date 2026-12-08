@@ -354,6 +354,8 @@ class Template(ProcessorMixin):
                 inputs.tools[i] = agent_template.wrap_tool(tool)
 
     def _preprocess_tool_call(self, inputs: StdTemplateInputs) -> None:
+        from swift.loss_scale.role import is_role_loss_masked
+
         i = 0
         messages = inputs.messages
         while i < len(messages):
@@ -369,7 +371,7 @@ class Template(ProcessorMixin):
                 prefixed_content = agent_template._add_tool_call_prefix(tool_content, pre_message)
                 if (self.loss_scale.base_strategy == 'role' and pre_message is not None
                         and pre_message['role'] == 'assistant' and isinstance(pre_message['content'], str)
-                        and pre_message['content'].strip() and pre_message.get('loss') is not False
+                        and pre_message['content'].strip() and not is_role_loss_masked(pre_message.get('loss'))
                         and not re.fullmatch(r'<think>\s*</think>|</think>', pre_message['content'].strip())
                         and tool_content and prefixed_content.endswith(tool_content)):
                     prefix = prefixed_content[:-len(tool_content)]
