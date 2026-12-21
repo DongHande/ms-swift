@@ -399,4 +399,42 @@ SHA256：`7853795b2381508a58729fce89bc039d2e55207d875094b8de30fb3355f37455`。�
 5. 多模态、Jinja 训练后端、RLHF、GPU SP/CP/Megatron 和多节点路径。
 6. 全量显式消息权重覆盖、非法/不完整工具 ID、Anthropic 输入、混合显式并行调用权重及 token-backed 终止符重叠矩阵。
 
+## 9. 2026-12-21 全量 DeepSeek-V4.1 审计与修复记录
+
+本节记录针对 `dsv41_128k_role_top1of5_right_thinking/train`（41 shards，共 `79,757` 条样本）全量对照审计的结论与实际修复范围。审计产物目录：`/data_train/vectorchen/output/audit_dsv41_role_loss_20261220/`。
+
+### 9.1 基线与分支状态
+
+- 仓库：`/data_train/vectorchen/github/ms-swift-codebuddy`，跟踪 `origin/feat/agent-role-loss-scale-v20261119`（`https://github.com/DongHande/ms-swift`）。
+- 对照官方仓库：`/data_train/vectorchen/github/ms-swift`（`d45d9253d`）。
+- 本地分支已从 `24925cfdf` 快进至 `4fb8e4455`（含 `6ca564de3` 与 `4fb8e4455`）。
+- 注意：`/data_train/vectorchen/env/DeepSeek/control/lib/python3.12/site-packages/swift/` 在本次审计时尚停留在 `24925cfdf` 快照，未包含 `6ca564de3` 及本轮 Bug #2 修复；使用该环境跑训练或导出前需同步代码并重算缓存指纹。
+
+### 9.2 已确认并修复的 2 个真实 Bug
+
+1. **Bug #1（P0）：`role` 策略漏判整型 `loss=0`**
+   - 影响证据（`24925cfdf` / `control` 环境）：全量扫描命中 `38,163 / 79,757` 行（`47.85%`），共 `2,084,361` 条消息（`assistant`: `927,913`，`tool_call`: `1,156,448`）。此前 1,000 行 smoke 对比显示未修复 `ctrl_role` 与 `ctrl_def` 仅 `514 / 1,000` 一致（典型样本如 `0:4` 监督 token `4,509 → 17,170`，`0:8` `4,674 → 29,991`）。
+   - 修复来源：远程已有提交 `6ca564de3`（已快进合入），新增 `is_role_loss_masked` 并同步替换 `swift/loss_scale/role.py` 与 `swift/template/base.py::_preprocess_tool_call` 中的 `is False` / `is not False` 判断。
+   - 验证：全量把 `loss` `0/1` 转为布尔后（`ctrl_role_boolloss`）与 `ctrl_def` 为 `79,757 / 79,757` 完全一致；快进合入后保留原始整型 `loss=0/1` 实测 `0:4`（`sup=4509`）、`0:8`（`sup=4674`）均与 `default+ignore_empty_think` 逐 token 一致。
+
+2. **Bug #2（P1）：合并连续 `user` 消息时漏插回合分隔符 `_query_turn_boundary()`**
+   - 影响证据：全量 `official_def` vs `ctrl_def` 唯一差异为 `1,004 / 79,757` 行（`1.26%`），与 `consec_user` 严格 1:1 对应（`diff:len+lbl+w = 999`，`diff:ids+lbl+w = 5`）。DeepSeek-V4.1 的边界 `<｜end▁of▁sentence｜><｜User｜>` 为 `[1, 128803]`，打断了原本跨消息合并的 `><` BPE token，导致大多净增 `+3` token（分布：`+3` 906 行、`+2` 12 行、`+6` 65 行、`+9` 10 行、`+12` 3 行、`+18` 1 行、`+5`/`+7` 各 1 行、`0` 5 行）；5 行打满 `max_length=131072` 截断导致 `input_ids` 偏移，其中 `4:1067`（`13330 vs 13333`）、`7:850`（`3691 vs 3694`）、`26:1016`（`846 vs 849`）监督 token 差 `-3`。`1:377`（`msg_tool_has_tag`）本身含 `consec_user`，差异同样仅为此项。
+   - 修复方式（本轮工作区修改，尚未提交）：
+     - `swift/template/base.py`：新增与官方同语义的 `_query_turn_prefix()`、`_query_turn_boundary()`；在 `_swift_prepare_inputs()` 合并相邻字符串 `user` 消息时插入 `boundary`。
+     - `role` 模式下，在 `_role_user_parts` 中若 `boundary` 非空则插入 `loss_scale=0.0` 的边界 part，避免 `RoleLossScale._query_context()` 吞掉分隔符，同时确保边界控制 token 在 `role_weights.user > 0` 时仍保持屏蔽。
+   - 验证：
+     - 单元测试：`tests/loss_scale/test_role_loss_scale.py`（新增 `test_consecutive_user_merge_preserves_query_turn_boundary` 覆盖 `default`/`role`、3 轮合并、非空/空边界）**`42 passed, 1 warning`**。
+     - 真实 DeepSeek-V4.1 样本复验（`0:4`, `0:8`, `0:97`, `1:377` 及全部 5 条截断行 `4:1067`, `7:713`, `7:850`, `8:1588`, `26:1016`）：`fixed_def` 与保留原始整型 `loss` 的 `fixed_role` 的 `len`/`ids`/`lbl`/`w`/`sup`/`wsum` 全部一致；与全量基准 `official_def` 的 `len`/`ids`/`lbl`/`sup` 全部一致（注：临时复验脚本 `w` 哈希使用 float64，而全量审计使用 float32；因 `default` 下有效权重为 `1.0 if label != -100 else 0.0`，`lbl` 一致即有效权重一致）。
+     - 非零权重边界检查（`0:97`，`role_weights.user=0.2`）：边界位置 `(33945)` 的前后用户 token 权重为 `0.2`，`<｜end▁of▁sentence｜><｜User｜>` 两个 token 的 `loss_scale` 为 `0.0, 0.0`、`labels` 为 `-100, -100`。
+
+### 9.3 本轮未改动项（`top1of5` 命中 0，无触发证据）
+
+为保持最小变更，以下项仅记录风险、未在本轮修改：
+
+1. `swift/loss_scale/base.py` 缺少 `is_start` 传递（`top1of5` 中 `msg_asst_empty_think_in_data = 0`、`msg_asst_close_no_open = 0`，未触发差异）。
+2. `RoleLossScale._split_assistant()` 对正文 `<think>`/`</think>` 严格报错且使用 `find('</think>')` 而非 `rpartition`（全量 0 命中）。
+3. `DeepseekV41Template._swift_prepare_inputs()` 遇到中途 `system` 时覆盖元数据（`row_mid_system = 0`）。
+4. `DeepseekV41Template` 尚未同步官方 `5efe3ab94` 更新（当前导出显式传 `--enable_thinking true`、使用 `swift` backend，抽样 `200/200` 含 `tools`）。
+5. `swift/template/base.py` 中 `tool + user` followup 的 `merged is None` 分支未补 `_query_turn_boundary()`（`row_tool_user_followup = 0`）。
+
 本文是本次迁移、当前变更、修复与验证证据的唯一中文审阅入口。补充设计和使用说明见 [Agent-role-loss-scale.md](../../../docs/source/Customization/Agent-role-loss-scale.md)；该能力文档及源分支旧结果不能替代本文的验收证据。原迁移策略与阶段产物已统一收录于第 6.2、7.3 节，不再维护独立1118迁移文档。

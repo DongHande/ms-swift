@@ -1524,6 +1524,20 @@ class Template(ProcessorMixin):
                         cur_val = message.get(key)
                         pre_message[key] = (pre_val if isinstance(pre_val, list) else [pre_val]) + \
                             (cur_val if isinstance(cur_val, list) else [cur_val])
+                elif pre_role == 'user' and isinstance(pre_content, str) and isinstance(content, str):
+                    # Two consecutive user turns remain separate turns; replay the turn boundary instead of gluing.
+                    boundary = self._query_turn_boundary()
+                    if self.loss_scale.base_strategy == 'role':
+                        parts = pre_message.get('_role_user_parts', [pre_message.copy()])
+                        if boundary:
+                            parts = parts + [{
+                                'role': 'user',
+                                'content': boundary,
+                                '_source_role': 'user',
+                                'loss_scale': 0.0,
+                            }]
+                        pre_message['_role_user_parts'] = parts + [message.copy()]
+                    pre_message['content'] = pre_content + boundary + content
                 else:
                     if self.loss_scale.base_strategy == 'role' and pre_role == 'user':
                         parts = pre_message.get('_role_user_parts', [pre_message.copy()])
@@ -1532,6 +1546,18 @@ class Template(ProcessorMixin):
                 messages.pop(i)
             else:
                 i += 1
+
+    def _query_turn_prefix(self) -> str:
+        """Text `prompt` renders before `{{QUERY}}`."""
+        for context in (self.template_meta.prompt or []):
+            if isinstance(context, str) and '{{QUERY}}' in context:
+                return context.split('{{QUERY}}', 1)[0]
+        return ''
+
+    def _query_turn_boundary(self) -> str:
+        """Text rendered between two query turns: `chat_sep` plus the prompt's opener."""
+        closing = ''.join(c for c in (self.template_meta.chat_sep or []) if isinstance(c, str))
+        return closing + self._query_turn_prefix()
 
     def _swift_encode(self, inputs: StdTemplateInputs):
         template_meta = self.template_meta

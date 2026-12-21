@@ -371,3 +371,44 @@ def test_removing_history_thinking_keeps_tool_separator(as_list):
     template._remove_history_thinking(inputs)
     actual = message['content'][0] if as_list else message['content']
     assert actual == 'answer\n\n'
+
+
+@pytest.mark.parametrize('chat_sep, prompt, expected_boundary', [
+    (['<｜end▁of▁sentence｜>'], ['<｜User｜>{{QUERY}}<｜Assistant｜>'], '<｜end▁of▁sentence｜><｜User｜>'),
+    ([], ['{{QUERY}}'], ''),
+])
+@pytest.mark.parametrize('strategy_name', ['default', 'role'])
+def test_consecutive_user_merge_preserves_query_turn_boundary(tmp_path, chat_sep, prompt, expected_boundary,
+                                                              strategy_name):
+    from types import SimpleNamespace
+
+    cfg_path = _write_config(tmp_path) if strategy_name == 'role' else None
+    loss_scale = get_loss_scale(strategy_name, cfg_path)
+    template = object.__new__(Template)
+    template.template_backend = 'swift'
+    template.use_chat_template = True
+    template.template_meta = SimpleNamespace(chat_sep=chat_sep, prompt=prompt)
+    template._loss_scale_cache = {}
+    template._loss_scale = strategy_name
+    template.role_loss_config = cfg_path
+    template._preprocess_tool_call = lambda _inputs: None
+    template._preprocess_standalone_tools = lambda _inputs: None
+    inputs = SimpleNamespace(messages=[
+        {'role': 'user', 'content': 'u1', 'loss_scale': 0.2},
+        {'role': 'user', 'content': 'u2', 'loss_scale': 0.4},
+        {'role': 'user', 'content': 'u3'},
+        {'role': 'assistant', 'content': 'a1'},
+    ])
+    Template._swift_prepare_inputs(template, inputs)
+    assert len(inputs.messages) == 2
+    merged = inputs.messages[0]
+    assert merged['content'] == f'u1{expected_boundary}u2{expected_boundary}u3'
+    if strategy_name == 'role':
+        contexts, weights = loss_scale([merged['content']], [ContextType.QUERY], inputs.messages)
+        assert ''.join(contexts) == merged['content']
+        if expected_boundary:
+            assert contexts == ['u1', expected_boundary, 'u2', expected_boundary, 'u3']
+            assert weights == [0.2, 0.0, 0.4, 0.0, 0.2]
+        else:
+            assert contexts == ['u1', 'u2', 'u3']
+            assert weights == [0.2, 0.4, 0.2]
