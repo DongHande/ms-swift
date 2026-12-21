@@ -412,3 +412,31 @@ def test_consecutive_user_merge_preserves_query_turn_boundary(tmp_path, chat_sep
         else:
             assert contexts == ['u1', 'u2', 'u3']
             assert weights == [0.2, 0.4, 0.2]
+
+
+def test_deepseek_system_header_token_stays_masked(tmp_path):
+    """验证 DeepSeek-V4/V4.1 内嵌在 SYSTEM 上下文中的控制头不被赋予 system 权重。"""
+    strategy = get_loss_scale('role+ignore_empty_think', _write_config(tmp_path))
+    contexts, weights = strategy(
+        ['<｜System｜>Reasoning Effort: 75\n\nhello', 'q', 'a'],
+        [ContextType.SYSTEM, ContextType.QUERY, ContextType.RESPONSE],
+        [{'role': 'user', 'content': 'q'}, {'role': 'assistant', 'content': 'a'}],
+        system_loss_scale=0.1,
+    )
+    assert contexts[:2] == ['<｜System｜>', 'Reasoning Effort: 75\n\nhello']
+    assert weights[:2] == [0.0, 0.1]
+
+
+@pytest.mark.parametrize('sep, merged', [('\n\n', True), ('', True), ('<sep>', False)])
+def test_parallel_tool_result_blocks_preserve_contiguous_span(tmp_path, sep, merged):
+    """验证仅含空白间隔的并行 tool_result 合并赋权，非空白模板间隔仍保持屏蔽。"""
+    strategy = get_loss_scale('role+ignore_empty_think', _write_config(tmp_path))
+    b1 = '<tool_result>r1</tool_result>'
+    b2 = '<tool_result>r2</tool_result>'
+    contexts, weights = strategy._split_tool_response('prefix' + b1 + sep + b2 + 'suffix', 0.3)
+    if merged:
+        assert contexts == ['prefix', b1 + sep + b2, 'suffix']
+        assert weights == [0.0, 0.3, 0.0]
+    else:
+        assert contexts == ['prefix', b1, sep, b2, 'suffix']
+        assert weights == [0.0, 0.3, 0.0, 0.3, 0.0]

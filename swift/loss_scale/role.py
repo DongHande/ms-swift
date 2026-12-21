@@ -229,20 +229,29 @@ class RoleLossScale(LossScale):
     @staticmethod
     def _split_tool_response(context: str, base_weight: float) -> Tuple[List[str], List[float]]:
         """保留tool_response完整块权重，同时屏蔽其外围模板字符。"""
+        matches = list(_TOOL_RESPONSE_RE.finditer(context))
+        if not matches:
+            return [context], [0.0]
         contexts, weights = [], []
-        start = 0
-        # 只给真实返回块赋权，ChatML前后缀继续保持0。
-        for match in _TOOL_RESPONSE_RE.finditer(context):
-            if match.start() > start:
-                contexts.append(context[start:match.start()])
-                weights.append(0.0)
-            contexts.append(match.group(0))
-            weights.append(base_weight)
-            start = match.end()
-        if start < len(context):
-            contexts.append(context[start:])
+        if matches[0].start() > 0:
+            contexts.append(context[:matches[0].start()])
             weights.append(0.0)
-        return (contexts, weights) if contexts else ([context], [0.0])
+        span_start, span_end = matches[0].start(), matches[0].end()
+        # 仅含空白间隔的并行返回块合并赋权，避免劈开 ">\n\n" 或 "><" 等跨块 BPE token。
+        for match in matches[1:]:
+            if context[span_end:match.start()].strip():
+                contexts.append(context[span_start:span_end])
+                weights.append(base_weight)
+                contexts.append(context[span_end:match.start()])
+                weights.append(0.0)
+                span_start = match.start()
+            span_end = match.end()
+        contexts.append(context[span_start:span_end])
+        weights.append(base_weight)
+        if span_end < len(context):
+            contexts.append(context[span_end:])
+            weights.append(0.0)
+        return contexts, weights
 
     def _query_context(self, context, message):
         if isinstance(context, dict) and 'text' in context:
@@ -283,7 +292,13 @@ class RoleLossScale(LossScale):
         for context, context_type in zip(context_list, context_types):
             if context_type == ContextType.SYSTEM:
                 weight = self._message_weight({'loss_scale': system_weight}, 'system')
-                contexts, weights = [context], [weight]
+                if isinstance(context, str) and context.startswith('<｜System｜>'):
+                    contexts = ['<｜System｜>', context[len('<｜System｜>'):]]
+                    weights = [0.0, weight]
+                    if not contexts[1]:
+                        contexts, weights = contexts[:1], weights[:1]
+                else:
+                    contexts, weights = [context], [weight]
             elif context_type == ContextType.QUERY:
                 contexts, weights = self._query_context(context, messages[2 * round_index])
             elif context_type == ContextType.RESPONSE:

@@ -32,7 +32,11 @@ def check_regions(encoded, tokenizer, config, template_type, case):
     if template_type == 'deepseek_v41':
         bos = '<｜begin▁of▁sentence｜>'
         assert text.startswith(bos)
-        add('system_content', len(bos), headers[0].start(), role_weights['system'])
+        sys_start = len(bos)
+        sys_header = '<｜System｜>'
+        if text.startswith(sys_header, sys_start):
+            sys_start += len(sys_header)
+        add('system_content', sys_start, headers[0].start(), role_weights['system'])
     masked = [message['content'] for message in case['data']['messages']
               if message.get('loss') is False and isinstance(message.get('content'), str) and message['content']]
     empty_assistants, current = [], None
@@ -69,8 +73,13 @@ def check_regions(encoded, tokenizer, config, template_type, case):
                     add('tool_call_terminator', header.start(), start, role_weights['tool_call'])
             matches = list(TOOL_RESULTS.finditer(body))
             if matches:
-                for match in matches:
-                    add('tool_response', start + match.start(), start + match.end(), role_weights['tool_response'])
+                span_start, span_end = matches[0].start(), matches[0].end()
+                for match in matches[1:]:
+                    if body[span_end:match.start()].strip():
+                        add('tool_response', start + span_start, start + span_end, role_weights['tool_response'])
+                        span_start = match.start()
+                    span_end = match.end()
+                add('tool_response', start + span_start, start + span_end, role_weights['tool_response'])
             else:
                 add('user_content', start, end, role_weights['user'])
         elif role == 'assistant':
